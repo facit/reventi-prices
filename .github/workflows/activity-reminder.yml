@@ -1,0 +1,44 @@
+name: Activity reminder
+
+# GitHub disables scheduled workflows in a public repository after 60 days without repository activity.
+# The price jobs make no commits. This workflow does not commit either: it opens an issue that reminds a
+# person to push a change, and closes it again once there is a recent commit.
+
+on:
+  schedule:
+    # Mondays at 08:23 UTC.
+    - cron: "23 8 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.event.repository.default_branch }}
+      TITLE: "Push a commit: the scheduled price jobs stop after 60 days without one"
+      REMIND_AFTER_DAYS: 45
+    steps:
+      - name: Open or close the reminder
+        run: |
+          last=$(gh api "repos/$GH_REPO/commits/$BRANCH" --jq .commit.committer.date)
+          days=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 86400 ))
+          open=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
+          echo "Last commit on $BRANCH: $last ($days days ago)." | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$days" -ge "$REMIND_AFTER_DAYS" ]; then
+            if [ -z "$open" ]; then
+              gh issue create --title "$TITLE" --body "The last commit on \`$BRANCH\` was $days days ago ($last).
+          GitHub disables the scheduled workflows of a public repository after 60 days without activity, so the
+          price jobs stop in about $(( 60 - days )) days. Push a commit to \`$BRANCH\` (any small, real change).
+          This issue closes itself at the next weekly check after the push."
+            fi
+          elif [ -n "$open" ]; then
+            gh issue close "$open" --comment "There is a recent commit ($days days ago). Closing."
+          fi

@@ -157,4 +157,6 @@ python3 prices_job.py validate     # check public/ against previous/
 - Settings, Pages, Build and deployment, Source: "GitHub Actions".
 - GitHub runs a schedule only from the default branch (`next`).
 - GitHub disables a schedule in a public repository after 60 days without repository activity. The jobs
-  make no commits. If the runs stop, enable both workflows again in the Actions tab.
+  make no commits. `activity-reminder.yml` checks every Monday: when the last commit on the default branch
+  is 45 days old, it opens an issue asking for a commit, and it closes the issue after one. It does not commit
+  by itself. If the runs stop anyway, enable the workflows again in the Actions tab.
