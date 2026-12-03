@@ -2,13 +2,13 @@
 
 Daily card price files for the SWU Scan and DeckWare apps (iOS and Android).
 
-A scheduled GitHub Action fetches the TCGplayer prices from [TCGCSV](https://tcgcsv.com) once a day and
+Scheduled GitHub Actions fetch the TCGplayer prices from [TCGCSV](https://tcgcsv.com) once a day and
 publishes one file per game on GitHub Pages. The apps read these files. They do not call TCGCSV, because
 TCGCSV's [usage guidelines](https://tcgcsv.com/docs#usage-guidelines) say: "Don't make requests to TCGCSV
-directly from user-facing applications." The same job publishes the euro exchange rates of the European
+directly from user-facing applications." Another workflow publishes the euro exchange rates of the European
 Central Bank (ECB).
 
-The files are deployed by the Action. They are not committed, so the history of this repository does not grow.
+The files are deployed by the Actions. They are not committed, so the history of this repository does not grow.
 
 ## Files
 
@@ -22,16 +22,30 @@ Each game file contains all groups (sets) of its category, so a new set needs no
 
 ## Schedule
 
-The job runs each day at 21:17 UTC (`.github/workflows/publish.yml`), and on demand from the Actions tab.
+There is one workflow per source. Each polls its source in the window when the source updates, and
+publishes as soon as the source has newer data. Both can also be started by hand from the Actions tab.
 
-- TCGCSV rebuilds once a day, "around 20:00:00 UTC" (<https://tcgcsv.com/>). The job runs about one hour later.
-- The ECB publishes its rates at about 16:00 CET (15:00 UTC) on its working days. On other days the file
-  keeps the rates of the last working day; read `date`.
-- GitHub can start a scheduled run late. Do not rely on an exact time.
+| Workflow | Polls | Source update |
+| --- | --- | --- |
+| `prices-tcgcsv.yml` | every 10 minutes, 20:07–22:57 UTC, every day | TCGCSV rebuilds once a day, "around 20:00:00 UTC" (<https://tcgcsv.com/>) |
+| `prices-ecb.yml` | every 15 minutes, 14:07–16:52 UTC, Monday to Friday | about 16:00 CET (15:00 UTC in winter, 14:00 UTC in summer) on ECB working days |
 
-TCGCSV asks clients to sync only when its `last-updated.txt` is newer than their last pull. If the published
-file already has that time in `source.lastUpdated`, the job publishes it again unchanged and does not fetch
-the groups. The manual run has a `force` input to fetch anyway.
+- A poll makes one request: TCGCSV's `last-updated.txt`, or the ECB's daily XML (about 2 kB). It compares
+  the answer with the published file (`source.lastUpdated`, or `date`). If nothing is newer, the run stops
+  there and deploys nothing.
+- If there is newer data, the run fetches that source only, validates all files and deploys the site. A
+  Pages deploy replaces the whole site, so the other source's files are copied from the published site.
+  Both workflows share one concurrency group, so only one of them reads and replaces the site at a time.
+- After a deploy, and after a failed validation, the run saves a record of the source's data (its
+  `last-updated.txt` time or ECB date) in the Actions cache. Later polls skip that data. So a failed
+  validation fails once, not on every poll, and a poll in the 10 minutes that Pages caches the old files
+  does not publish the same data again. A manual run ignores the record.
+- On days without new ECB rates the file keeps the rates of the last working day; read `date`.
+- GitHub can start a scheduled run late, or skip it when it is busy. Do not rely on an exact time.
+
+TCGCSV asks clients to sync only when its `last-updated.txt` is newer than their last pull. If a published
+game file already has that time in `source.lastUpdated`, the job copies it unchanged and does not fetch its
+groups. The manual TCGCSV run has a `force` input to fetch anyway.
 
 ## Format
 
@@ -112,7 +126,7 @@ The job fails, and the last good files stay online, if one of these is true:
 - A group that has prices in the published file has none now.
 - A rate is not a positive number, or the USD rate is missing.
 
-If a larger change is correct, start the workflow by hand with the `allow_drop` input.
+If a larger change is correct, start "Publish TCGCSV prices" by hand with the `allow_drop` input.
 
 ## Sources
 
@@ -141,6 +155,6 @@ python3 prices_job.py validate     # check public/ against previous/
 ## Setup
 
 - Settings, Pages, Build and deployment, Source: "GitHub Actions".
-- GitHub runs a schedule only from the default branch.
-- GitHub disables a schedule in a public repository after 60 days without repository activity. This job
-  makes no commits. If the daily run stops, enable the workflow again in the Actions tab.
+- GitHub runs a schedule only from the default branch (`next`).
+- GitHub disables a schedule in a public repository after 60 days without repository activity. The jobs
+  make no commits. If the runs stop, enable both workflows again in the Actions tab.

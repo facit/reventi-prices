@@ -1,0 +1,37 @@
+name: Publish TCGCSV prices
+
+on:
+  schedule:
+    # Every 10 minutes from 20:07 to 22:57 UTC. TCGCSV rebuilds "around 20:00:00 UTC" (https://tcgcsv.com/).
+    # A poll costs one request (last-updated.txt) and does nothing until TCGCSV has a newer build.
+    # Not on the hour: GitHub delays scheduled runs at the start of each hour.
+    - cron: "7-57/10 20-22 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Fetch TCGCSV again, even if it has no newer build
+        type: boolean
+        default: false
+      allow_drop:
+        description: Publish even if a game has fewer groups, or a group lost its prices
+        type: boolean
+        default: false
+
+permissions: {}
+
+# Shared with prices-ecb.yml: one run at a time reads and replaces the published site.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      source: tcgcsv
+      force: ${{ inputs.force || false }}
+      allow_drop: ${{ inputs.allow_drop || false }}

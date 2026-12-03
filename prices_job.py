@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Daily price job for reventi-prices.
+"""Price job for reventi-prices.
 
-Three commands, run in this order by .github/workflows/publish.yml:
+Four commands, run in this order by .github/workflows/publish.yml for one source at a time:
 
   previous   download the files that are published now (the baseline for the checks)
-  build      fetch TCGCSV and the ECB rates and write the new files
+  check      ask the source whether it has newer data than the published files (cheap)
+  build      fetch the source and write the new files; the other source's files are copied
   validate   check the new files; a problem makes the job fail before the deploy
 
 Standard library only. See README.md for the file format.
@@ -35,6 +36,7 @@ ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
 ECB_NS = "{http://www.ecb.int/vocabulary/2002-08-01/eurofxref}"
 PAGES_URL = "https://facit.github.io/reventi-prices"
 FX_PATH = "fx/eur.json"
+SOURCES = ("tcgcsv", "ecb")
 
 # TCGCSV asks for 100 ms between requests; its FAQ example uses 250 ms.
 SPACING_S = 0.25
@@ -75,6 +77,11 @@ def game_path(category: int) -> str:
 
 def published_paths() -> list[str]:
     return [game_path(category) for category in CATEGORIES] + [FX_PATH]
+
+
+def source_paths(source: str) -> list[str]:
+    """The published files that come from one source."""
+    return [game_path(category) for category in CATEGORIES] if source == "tcgcsv" else [FX_PATH]
 
 
 def utc_now() -> str:
@@ -240,30 +247,55 @@ def is_reusable(previous, category: int, last_updated: str | None) -> bool:
     )
 
 
-def build(out_dir: Path, previous_dir: Path, force: bool = False, get=http_get, sleep=time.sleep) -> None:
+def copy_published(out_dir: Path, previous_dir: Path, rel: str) -> bool:
+    """Copy a published file into the new site. False if there is no published file."""
+    if not (previous_dir / rel).is_file():
+        return False
+    (out_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(previous_dir / rel, out_dir / rel)
+    return True
+
+
+def build(
+    out_dir: Path, previous_dir: Path, force: bool = False, get=http_get, sleep=time.sleep, source: str | None = None
+) -> None:
+    """Write the whole site to out_dir.
+
+    source is "tcgcsv" or "ecb": fetch that source and copy the other source's published files, because a
+    Pages deploy replaces the whole site. A file that is not published yet is fetched. None fetches both.
+    """
     started = time.monotonic()
     generated_at = utc_now()
     client = Tcgcsv(get, sleep)
-    last_updated = parse_last_updated(client.get("last-updated.txt"))
-    if last_updated is None:
-        print("TCGCSV last-updated.txt is not readable; lastUpdated will be null", file=sys.stderr)
-
     states = {}
-    for category in CATEGORIES:
-        rel = game_path(category)
-        if not force and is_reusable(read_json(previous_dir / rel), category, last_updated):
-            (out_dir / rel).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(previous_dir / rel, out_dir / rel)
-            states[rel] = "reused, TCGCSV has no newer build"
-        else:
-            write_json(out_dir / rel, build_game(category, client, last_updated, generated_at))
-            states[rel] = "fetched"
+    if source not in (None, "tcgcsv"):
+        for rel in source_paths("tcgcsv"):
+            if copy_published(out_dir, previous_dir, rel):
+                states[rel] = "copied from the published site"
 
-    if "fetched" in states.values() and parse_last_updated(client.get("last-updated.txt")) != last_updated:
-        raise JobError("TCGCSV made a new build during the sync; the files can be mixed. Run the job again.")
+    if any(rel not in states for rel in source_paths("tcgcsv")):
+        last_updated = parse_last_updated(client.get("last-updated.txt"))
+        if last_updated is None:
+            print("TCGCSV last-updated.txt is not readable; lastUpdated will be null", file=sys.stderr)
+        for category in CATEGORIES:
+            rel = game_path(category)
+            if rel in states:
+                continue
+            if not force and is_reusable(read_json(previous_dir / rel), category, last_updated):
+                copy_published(out_dir, previous_dir, rel)
+                states[rel] = "reused, TCGCSV has no newer build"
+            else:
+                write_json(out_dir / rel, build_game(category, client, last_updated, generated_at))
+                states[rel] = "fetched"
 
-    write_json(out_dir / FX_PATH, build_fx(get(ECB_URL), generated_at))
-    states[FX_PATH] = "fetched"
+        if "fetched" in states.values() and parse_last_updated(client.get("last-updated.txt")) != last_updated:
+            raise JobError("TCGCSV made a new build during the sync; the files can be mixed. Run the job again.")
+
+    if source not in (None, "ecb") and copy_published(out_dir, previous_dir, FX_PATH):
+        states[FX_PATH] = "copied from the published site"
+    else:
+        write_json(out_dir / FX_PATH, build_fx(get(ECB_URL), generated_at))
+        states[FX_PATH] = "fetched"
     (out_dir / "index.html").write_text(INDEX_HTML, encoding="utf-8")
 
     lines = [f"{summary_line(out_dir, rel)}, {states[rel]}" for rel in published_paths()]
@@ -300,6 +332,27 @@ def fetch_previous(previous_dir: Path, get=http_get) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         print(f"{rel}: {len(data)} bytes")
+
+
+def check(previous_dir: Path, source: str, get=http_get) -> tuple[bool, str | None]:
+    """Does the source have newer data than the published files? Returns (changed, stamp).
+
+    The stamp names the source's data: TCGCSV's last-updated time, or the date of the ECB rates. One request.
+    """
+    if source == "tcgcsv":
+        stamp = parse_last_updated(get(f"{TCGCSV}/last-updated.txt"))
+        if stamp is None:
+            # A full sync on every poll would load TCGCSV; a manual run with force still fetches.
+            print("TCGCSV last-updated.txt is not readable; nothing to do", file=sys.stderr)
+            return False, None
+        changed = not all(
+            is_reusable(read_json(previous_dir / game_path(category)), category, stamp) for category in CATEGORIES
+        )
+    else:
+        stamp, _ = parse_ecb(get(ECB_URL))
+        previous = read_json(previous_dir / FX_PATH)
+        changed = not isinstance(previous, dict) or previous.get("date") != stamp
+    return changed, stamp
 
 
 # ---------------------------------------------------------------- validation
@@ -423,13 +476,16 @@ def validate(out_dir: Path, previous_dir: Path, allow_drop: bool = False) -> lis
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Daily price job for reventi-prices.")
+    parser = argparse.ArgumentParser(description="Price job for reventi-prices.")
     parser.add_argument("--out", type=Path, default=Path("public"), help="folder for the new files")
     parser.add_argument("--previous", type=Path, default=Path("previous"), help="folder for the published files")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("previous", help="download the files that are published now")
+    check_parser = commands.add_parser("check", help="ask a source whether it has newer data than the published files")
+    check_parser.add_argument("--source", choices=SOURCES, required=True)
     build_parser = commands.add_parser("build", help="fetch the sources and write the new files")
     build_parser.add_argument("--force", action="store_true", help="fetch TCGCSV even if it has no newer build")
+    build_parser.add_argument("--source", choices=SOURCES, help="fetch only this source; copy the other's files")
     validate_parser = commands.add_parser("validate", help="check the new files")
     validate_parser.add_argument("--allow-drop", action="store_true", help="skip the comparison with the published files")
     args = parser.parse_args(argv)
@@ -437,8 +493,14 @@ def main(argv=None) -> int:
     try:
         if args.command == "previous":
             fetch_previous(args.previous)
+        elif args.command == "check":
+            changed, stamp = check(args.previous, args.source)
+            print(f"{args.source}: {'newer data' if changed else 'no newer data'} ({stamp})")
+            if os.environ.get("GITHUB_OUTPUT"):
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                    output.write(f"changed={str(changed).lower()}\nstamp={stamp or ''}\n")
         elif args.command == "build":
-            build(args.out, args.previous, args.force)
+            build(args.out, args.previous, args.force, source=args.source)
         else:
             problems = validate(args.out, args.previous, args.allow_drop)
             if problems:
