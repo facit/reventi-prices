@@ -50,8 +50,8 @@ class TempDirs(unittest.TestCase):
         self.sources = FakeSources()
         self.sleeps = []
 
-    def build(self, force=False):
-        job.build(self.out, self.previous, force, get=self.sources.get, sleep=self.sleeps.append)
+    def build(self, force=False, source=None):
+        job.build(self.out, self.previous, force, get=self.sources.get, sleep=self.sleeps.append, source=source)
 
     def publish(self):
         """Make the built files the published ones, as a deploy does."""
@@ -340,6 +340,106 @@ class ValidationTests(TempDirs):
                 (self.out / "fx/eur.json").write_bytes(good)
                 self.edit(self.out, "fx/eur.json", change)
                 self.assertEqual(self.problems(), [f"fx/eur.json: {problem.strip()}"])
+
+
+class SourceTests(TempDirs):
+    """One workflow per source: fetch that source, copy the other source's published files."""
+
+    def setUp(self):
+        super().setUp()
+        self.build()
+        self.publish()
+        # Mark the published files, to see whether a build copied them.
+        for rel in job.published_paths():
+            self.edit(self.previous, rel, lambda doc: doc.update(generatedAt="2000-01-01T00:00:00Z"))
+        self.sources.urls.clear()
+
+    def generated(self, rel):
+        return json.loads((self.out / rel).read_bytes())["generatedAt"]
+
+    def test_ecb_build_copies_the_game_files(self):
+        self.build(source="ecb")
+        self.assertEqual(self.sources.urls, [job.ECB_URL])
+        self.assertEqual(self.generated("tcgplayer/79.json"), "2000-01-01T00:00:00Z")
+        self.assertNotEqual(self.generated("fx/eur.json"), "2000-01-01T00:00:00Z")
+        self.assertEqual(job.validate(self.out, self.previous), [])
+
+    def test_tcgcsv_build_copies_the_fx_file(self):
+        self.sources.responses[f"{job.TCGCSV}/last-updated.txt"] = b"2026-11-20T20:03:10+0000"
+        self.build(source="tcgcsv")
+        self.assertNotIn(job.ECB_URL, self.sources.urls)
+        self.assertEqual(self.generated("fx/eur.json"), "2000-01-01T00:00:00Z")
+        self.assertNotEqual(self.generated("tcgplayer/79.json"), "2000-01-01T00:00:00Z")
+        self.assertEqual(job.validate(self.out, self.previous), [])
+
+    def test_tcgcsv_build_keeps_the_reuse_rule(self):
+        self.build(source="tcgcsv")
+        self.assertEqual(self.sources.urls, [f"{job.TCGCSV}/last-updated.txt"])
+        self.build(source="tcgcsv", force=True)
+        self.assertEqual(self.generated("fx/eur.json"), "2000-01-01T00:00:00Z")
+        self.assertNotEqual(self.generated("tcgplayer/79.json"), "2000-01-01T00:00:00Z")
+
+    def test_a_file_that_is_not_published_yet_is_fetched(self):
+        (self.previous / "fx/eur.json").unlink()
+        (self.previous / "tcgplayer/92.json").unlink()
+        self.build(source="tcgcsv")
+        self.assertIn(job.ECB_URL, self.sources.urls)
+        self.assertIn(f"{job.TCGCSV}/tcgplayer/92/groups", self.sources.urls)
+        self.assertNotIn(f"{job.TCGCSV}/tcgplayer/79/groups", self.sources.urls)
+        self.sources.urls.clear()
+        (self.previous / "tcgplayer/79.json").unlink()
+        self.build(source="ecb")
+        self.assertIn(f"{job.TCGCSV}/tcgplayer/79/groups", self.sources.urls)
+        self.assertEqual(job.validate(self.out, self.previous), [])
+
+
+class CheckTests(TempDirs):
+    def check(self, source):
+        return job.check(self.previous, source, get=self.sources.get)
+
+    def test_nothing_published_is_newer_data(self):
+        self.assertEqual(self.check("tcgcsv"), (True, "2026-11-19T20:04:34Z"))
+        self.assertEqual(self.check("ecb"), (True, "2026-11-19"))
+
+    def test_same_data_is_not_newer(self):
+        self.build()
+        self.publish()
+        self.sources.urls.clear()
+        self.assertEqual(self.check("tcgcsv"), (False, "2026-11-19T20:04:34Z"))
+        self.assertEqual(self.check("ecb"), (False, "2026-11-19"))
+        # One request per check.
+        self.assertEqual(self.sources.urls, [f"{job.TCGCSV}/last-updated.txt", job.ECB_URL])
+
+    def test_newer_data(self):
+        self.build()
+        self.publish()
+        self.sources.responses[f"{job.TCGCSV}/last-updated.txt"] = b"2026-11-20T20:03:10+0000"
+        self.sources.responses[job.ECB_URL] = fixture("eurofxref-daily.xml").replace(b"2026-11-19", b"2026-11-20")
+        self.assertEqual(self.check("tcgcsv"), (True, "2026-11-20T20:03:10Z"))
+        self.assertEqual(self.check("ecb"), (True, "2026-11-20"))
+
+    def test_one_stale_game_file_is_newer_data(self):
+        self.build()
+        self.publish()
+        self.edit(self.previous, "tcgplayer/92.json", lambda doc: doc["source"].update(lastUpdated="2026-11-18T20:00:00Z"))
+        self.assertEqual(self.check("tcgcsv"), (True, "2026-11-19T20:04:34Z"))
+
+    def test_unreadable_last_updated_does_nothing(self):
+        self.sources.responses[f"{job.TCGCSV}/last-updated.txt"] = b"<html>"
+        self.assertEqual(self.check("tcgcsv"), (False, None))
+
+    def test_unreadable_ecb_file_fails(self):
+        self.sources.responses[job.ECB_URL] = b"not xml"
+        with self.assertRaises(job.JobError):
+            self.check("ecb")
+
+    def test_command_writes_the_step_outputs(self):
+        output = self.previous.parent / "github_output"
+        with mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(output)}), mock.patch.object(
+            job, "check", return_value=(True, "2026-11-20")
+        ):
+            self.assertEqual(job.main(["--previous", str(self.previous), "check", "--source", "ecb"]), 0)
+        self.assertEqual(output.read_text(), "changed=true\nstamp=2026-11-20\n")
 
 
 class CommandLineTests(TempDirs):

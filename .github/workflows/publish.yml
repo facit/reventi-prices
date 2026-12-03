@@ -1,27 +1,21 @@
-name: Publish prices
+name: Publish
+
+# Shared by prices-tcgcsv.yml and prices-ecb.yml. Each run handles one source: it asks the source
+# whether it has newer data, and only then fetches it, validates the files and deploys the site. A
+# Pages deploy replaces the whole site, so the other source's files are copied from the published site.
 
 on:
-  schedule:
-    # 21:17 UTC, every day. TCGCSV rebuilds "around 20:00:00 UTC" (https://tcgcsv.com/);
-    # its last-updated.txt showed 20:04:34. The ECB rates of the day are out at about 15:00 UTC.
-    # Not on the hour: GitHub delays scheduled runs at the start of each hour.
-    - cron: "17 21 * * *"
-  workflow_dispatch:
+  workflow_call:
     inputs:
+      source:
+        type: string
+        required: true
       force:
-        description: Fetch TCGCSV again, even if it has no newer build
         type: boolean
         default: false
       allow_drop:
-        description: Publish even if a game has fewer groups, or a group lost its prices
         type: boolean
         default: false
-
-permissions: {}
-
-concurrency:
-  group: pages
-  cancel-in-progress: false
 
 jobs:
   build:
@@ -29,23 +23,72 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      run: ${{ steps.go.outputs.run }}
+      stamp: ${{ steps.check.outputs.stamp }}
     steps:
       - uses: actions/checkout@v4
-      - name: Run the tests
-        run: python3 -m unittest
       - name: Download the published files
         run: python3 prices_job.py previous
-      - name: Fetch TCGCSV and the ECB rates
-        run: python3 prices_job.py build ${{ inputs.force && '--force' || '' }}
+      - name: Ask ${{ inputs.source }} for newer data
+        id: check
+        run: python3 prices_job.py check --source ${{ inputs.source }}
+      # A record for each source stamp that was published or failed validation. Without it, every poll
+      # after a failed validation fails again (one email each), and a poll within the 10 minutes that
+      # Pages caches the old files publishes the same data again.
+      - name: Look for a record of this data
+        id: seen
+        if: steps.check.outputs.changed == 'true' && steps.check.outputs.stamp != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: .attempted
+          key: attempted-${{ inputs.source }}-${{ steps.check.outputs.stamp }}
+          lookup-only: true
+      - name: Decide
+        id: go
+        env:
+          CHANGED: ${{ steps.check.outputs.changed }}
+          SEEN: ${{ steps.seen.outputs.cache-hit }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          if [ "$MANUAL" = true ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif [ "$CHANGED" = true ] && [ "$SEEN" != true ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            reason="no newer data"
+            if [ "$SEEN" = true ]; then reason="this data was already published or failed validation"; fi
+            echo "Nothing to do: $reason." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Run the tests
+        if: steps.go.outputs.run == 'true'
+        run: python3 -m unittest
+      - name: Fetch ${{ inputs.source }}
+        if: steps.go.outputs.run == 'true'
+        run: python3 prices_job.py build --source ${{ inputs.source }} ${{ inputs.force && '--force' || '' }}
       - name: Validate
+        id: validate
+        if: steps.go.outputs.run == 'true'
         run: python3 prices_job.py validate ${{ inputs.allow_drop && '--allow-drop' || '' }}
+      - name: Record the failed validation
+        if: failure() && steps.validate.outcome == 'failure' && steps.check.outputs.stamp != ''
+        run: mkdir -p .attempted && echo failed > .attempted/state
+      - name: Save the record
+        if: failure() && steps.validate.outcome == 'failure' && steps.check.outputs.stamp != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .attempted
+          key: attempted-${{ inputs.source }}-${{ steps.check.outputs.stamp }}
       - uses: actions/upload-pages-artifact@v3
+        if: steps.go.outputs.run == 'true'
         with:
           path: public
 
-  # Runs only if every step of the build job passed. If not, the last good files stay online.
+  # Runs only if the build job made new files and every step passed. If not, the last good files stay online.
   deploy:
     needs: build
+    if: needs.build.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -57,3 +100,12 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+      - name: Record the published data
+        if: needs.build.outputs.stamp != ''
+        run: mkdir -p .attempted && echo published > .attempted/state
+      - name: Save the record
+        if: needs.build.outputs.stamp != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .attempted
+          key: attempted-${{ inputs.source }}-${{ needs.build.outputs.stamp }}

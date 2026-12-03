@@ -1,0 +1,26 @@
+name: Publish ECB rates
+
+on:
+  schedule:
+    # Every 15 minutes from 14:07 to 16:52 UTC, Monday to Friday. The ECB publishes at about 16:00 CET:
+    # 15:00 UTC in winter, 14:00 UTC in summer. It publishes nothing at weekends or on its holidays;
+    # those polls do nothing. A poll costs one request (the daily XML, about 2 kB).
+    - cron: "7-52/15 14-16 * * 1-5"
+  workflow_dispatch:
+
+permissions: {}
+
+# Shared with prices-tcgcsv.yml: one run at a time reads and replaces the published site.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      source: ecb
