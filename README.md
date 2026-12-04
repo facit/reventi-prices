@@ -108,8 +108,11 @@ ECB's date for the rates. The rates are the ECB's values, not changed.
 
 - Get the file with a conditional GET. Save the `ETag` (or `Last-Modified`) of the last answer and send it
   as `If-None-Match` (or `If-Modified-Since`). An answer of `304 Not Modified` means: keep the saved file.
-- Save the file on the device and read prices from the saved copy. The file changes once a day, so one check
-  per day is sufficient.
+- Save the file on the device and read prices from the saved copy. Check for a new file when the saved file's
+  `source.lastUpdated` is 24 h 30 min old or more, at most once an hour while it stays that old. TCGCSV builds
+  once a day at about 20:00 UTC, and the 30 minutes cover the publish. Also check when the last check is a day
+  old; this is the only rule when `lastUpdated` is null. The apps follow these rules (ReventiCore #91,
+  ReventiCore-android #82).
 - Send `Accept-Encoding: gzip`. The Star Wars: Unlimited file is about 1.4 MB, and about 120 kB with gzip.
 - If the request fails, use the saved file. Show the age of the prices from `source.lastUpdated`.
 - Do not call tcgcsv.com from an app.
