@@ -178,8 +178,21 @@ def parse_ecb(data: bytes) -> tuple[str, dict[str, float]]:
 # ---------------------------------------------------------------- build
 
 
-def build_game(category: int, client: Tcgcsv, last_updated: str | None, generated_at: str) -> dict:
-    """One game's file: the header, TCGCSV's group list and TCGCSV's price rows, all unchanged."""
+def published_rows(previous, group_id) -> list:
+    """The price rows of a group in a published game file. An unreadable file or group has none."""
+    prices = previous.get("prices") if isinstance(previous, dict) else None
+    rows = prices.get(str(group_id)) if isinstance(prices, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
+def build_game(
+    category: int, client: Tcgcsv, last_updated: str | None, generated_at: str, previous=None, allow_drop: bool = False
+) -> dict:
+    """One game's file: the header, TCGCSV's group list and TCGCSV's price rows, all unchanged.
+
+    previous is the published game file. A group with published price rows must still have a price
+    file: a 404 for it is a failed fetch, unless allow_drop is set.
+    """
     groups_path = f"tcgplayer/{category}/groups"
     groups = parse_envelope(client.get(groups_path), f"category {category} groups")
     prices = {}
@@ -192,7 +205,13 @@ def build_game(category: int, client: Tcgcsv, last_updated: str | None, generate
         except HttpStatusError as error:
             if error.status != 404:
                 raise
-            # TCGCSV has no price file for a group that has no products yet.
+            # TCGCSV has no price file for a group that has no products yet. A group whose prices
+            # are all gone still has one, with an empty results list.
+            had = len(published_rows(previous, group_id))
+            if had and not allow_drop:
+                raise JobError(
+                    f"group {group_id}: no price file (HTTP 404), but the published file has {had} price rows for it"
+                ) from error
             print(f"group {group_id}: no price file (HTTP 404), written as empty", file=sys.stderr)
             rows = []
         prices[str(group_id)] = rows
@@ -257,7 +276,13 @@ def copy_published(out_dir: Path, previous_dir: Path, rel: str) -> bool:
 
 
 def build(
-    out_dir: Path, previous_dir: Path, force: bool = False, get=http_get, sleep=time.sleep, source: str | None = None
+    out_dir: Path,
+    previous_dir: Path,
+    force: bool = False,
+    get=http_get,
+    sleep=time.sleep,
+    source: str | None = None,
+    allow_drop: bool = False,
 ) -> None:
     """Write the whole site to out_dir.
 
@@ -281,11 +306,13 @@ def build(
             rel = game_path(category)
             if rel in states:
                 continue
-            if not force and is_reusable(read_json(previous_dir / rel), category, last_updated):
+            previous = read_json(previous_dir / rel)
+            if not force and is_reusable(previous, category, last_updated):
                 copy_published(out_dir, previous_dir, rel)
                 states[rel] = "reused, TCGCSV has no newer build"
             else:
-                write_json(out_dir / rel, build_game(category, client, last_updated, generated_at))
+                doc = build_game(category, client, last_updated, generated_at, previous, allow_drop)
+                write_json(out_dir / rel, doc)
                 states[rel] = "fetched"
 
         if "fetched" in states.values() and parse_last_updated(client.get("last-updated.txt")) != last_updated:
@@ -358,12 +385,8 @@ def check(previous_dir: Path, source: str, get=http_get) -> tuple[bool, str | No
 # ---------------------------------------------------------------- validation
 
 
-# A group with at most this many price rows in the published file can have none now.
-MAX_ROWS_A_GROUP_CAN_LOSE = 5
-
-
 def allowed_group_drop(previous_count: int) -> int:
-    """How many groups a game can lose from one day to the next.
+    """How many groups a game can lose from one day to the next. Also: how many can lose all their prices.
 
     TCGplayer sometimes removes or merges a group (a duplicate, a set filed twice). The published
     file is the baseline, so a strict rule would stop all updates until a person steps in. A drop
@@ -416,8 +439,11 @@ def check_game(doc, category: int) -> list[str]:
     return problems
 
 
-def check_drop(doc, previous) -> list[str]:
-    """Compare a valid new game file with the published one. No published file: no problems."""
+def check_drop(doc, previous, notes: list[str] | None = None) -> list[str]:
+    """Compare a valid new game file with the published one. No published file: no problems.
+
+    notes gets a line for each change that passes and that a person may want to see.
+    """
     if not isinstance(previous, dict) or not isinstance(previous.get("groups"), list):
         return []
     problems = []
@@ -425,19 +451,19 @@ def check_drop(doc, previous) -> list[str]:
     allowed = allowed_group_drop(before)
     if now < before - allowed:
         problems.append(f"{now} groups, but the published file has {before} (a drop of {allowed} is allowed)")
-    # A group that had many price rows and now has none is a failed fetch, not a market change.
-    # A group with a few rows can lose them all: the last listings of a presale or promo set sold.
-    old_prices = previous.get("prices") if isinstance(previous.get("prices"), dict) else {}
+    # The build fails if a group with published prices has no price file. So an empty group here is
+    # TCGCSV's own answer: the last listings of a small set sold. Many at once looks like a broken build.
     emptied = sorted(
-        group_id
-        for group_id, rows in doc["prices"].items()
-        if not rows and len(old_prices.get(group_id) or []) > MAX_ROWS_A_GROUP_CAN_LOSE
+        group_id for group_id, rows in doc["prices"].items() if not rows and published_rows(previous, group_id)
     )
-    if emptied:
+    if len(emptied) > allowed:
         problems.append(
-            f"groups with more than {MAX_ROWS_A_GROUP_CAN_LOSE} price rows in the published file"
-            f" and none now: {', '.join(emptied)}"
+            f"{len(emptied)} groups with prices in the published file and none now ({allowed} is allowed):"
+            f" {', '.join(emptied)}"
         )
+    elif emptied and notes is not None:
+        counts = ", ".join(f"{group_id} (had {len(published_rows(previous, group_id))})" for group_id in emptied)
+        notes.append(f"groups with prices in the published file and none now: {counts}")
     return problems
 
 
@@ -461,8 +487,13 @@ def check_fx(doc) -> list[str]:
     return problems
 
 
-def validate(out_dir: Path, previous_dir: Path, allow_drop: bool = False) -> list[str]:
-    """Every problem in the new files, as "<file>: <problem>". An empty list means: publish."""
+def validate(
+    out_dir: Path, previous_dir: Path, allow_drop: bool = False, notes: list[str] | None = None
+) -> list[str]:
+    """Every problem in the new files, as "<file>: <problem>". An empty list means: publish.
+
+    notes gets "<file>: <note>" lines: changes that pass and that a person may want to see.
+    """
     problems = []
     for rel in published_paths():
         path = out_dir / rel
@@ -479,7 +510,10 @@ def validate(out_dir: Path, previous_dir: Path, allow_drop: bool = False) -> lis
         else:
             found = check_game(doc, int(Path(rel).stem))
             if not found and not allow_drop:
-                found = check_drop(doc, read_json(previous_dir / rel))
+                game_notes = []
+                found = check_drop(doc, read_json(previous_dir / rel), game_notes)
+                if notes is not None:
+                    notes += [f"{rel}: {note}" for note in game_notes]
         problems += [f"{rel}: {problem}" for problem in found]
     return problems
 
@@ -498,6 +532,9 @@ def main(argv=None) -> int:
     build_parser = commands.add_parser("build", help="fetch the sources and write the new files")
     build_parser.add_argument("--force", action="store_true", help="fetch TCGCSV even if it has no newer build")
     build_parser.add_argument("--source", choices=SOURCES, help="fetch only this source; copy the other's files")
+    build_parser.add_argument(
+        "--allow-drop", action="store_true", help="accept a missing price file for a group with published prices"
+    )
     validate_parser = commands.add_parser("validate", help="check the new files")
     validate_parser.add_argument("--allow-drop", action="store_true", help="skip the comparison with the published files")
     args = parser.parse_args(argv)
@@ -512,9 +549,15 @@ def main(argv=None) -> int:
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                     output.write(f"changed={str(changed).lower()}\nstamp={stamp or ''}\n")
         elif args.command == "build":
-            build(args.out, args.previous, args.force, source=args.source)
+            build(args.out, args.previous, args.force, source=args.source, allow_drop=args.allow_drop)
         else:
-            problems = validate(args.out, args.previous, args.allow_drop)
+            notes = []
+            problems = validate(args.out, args.previous, args.allow_drop, notes)
+            if notes:
+                print("\n".join(notes))
+                if os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                        summary.write("".join(f"- {note}\n" for note in notes))
             if problems:
                 print("\n".join(problems), file=sys.stderr)
                 return 1

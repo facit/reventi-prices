@@ -311,24 +311,55 @@ class ValidationTests(TempDirs):
         self.edit(self.previous, "tcgplayer/79.json", lambda doc: (doc["groups"].pop(), doc["prices"].pop("24999")))
         self.assertEqual(self.problems(), [])
 
-    def empty_group_that_had(self, count: int) -> None:
-        """Group 24812 has `count` price rows in the published file and none in the new one."""
-        rows = [{"productId": i} for i in range(count)]
-        self.edit(self.previous, "tcgplayer/79.json", lambda doc: doc["prices"].update({"24812": rows}))
-        self.edit(self.out, "tcgplayer/79.json", lambda doc: doc["prices"].update({"24812": []}))
+    def empty_group(self, group_id: str) -> None:
+        """The group has no price rows in the new 79 file, which keeps other rows."""
+        self.edit(self.out, "tcgplayer/79.json", lambda doc: doc["prices"].update({group_id: []}))
         self.edit(self.out, "tcgplayer/79.json", lambda doc: doc["prices"]["23406"].append({"productId": 1}))
 
-    def test_group_that_lost_all_its_many_prices_fails(self):
-        self.empty_group_that_had(6)
+    def test_one_group_that_lost_all_its_prices_is_valid_and_noted(self):
+        self.empty_group("24812")
+        notes = []
+        self.assertEqual(self.problems(notes=notes), [])
+        had = len(json.loads(fixture("prices_24812.json"))["results"])
         self.assertEqual(
-            self.problems(),
-            ["tcgplayer/79.json: groups with more than 5 price rows in the published file and none now: 24812"],
+            notes, [f"tcgplayer/79.json: groups with prices in the published file and none now: 24812 (had {had})"]
         )
+
+    def test_more_emptied_groups_than_the_allowed_drop_fails(self):
+        self.edit(self.previous, "tcgplayer/79.json", lambda doc: doc["prices"].update({"24999": [{"productId": 2}]}))
+        self.empty_group("24812")
+        notes = []
+        self.assertEqual(
+            self.problems(notes=notes),
+            ["tcgplayer/79.json: 2 groups with prices in the published file and none now (1 is allowed): 24812, 24999"],
+        )
+        self.assertEqual(notes, [])
         self.assertEqual(self.problems(allow_drop=True), [])
 
-    def test_group_that_lost_its_few_prices_is_valid(self):
-        self.empty_group_that_had(5)
+    def test_published_prices_that_are_not_a_row_list_are_ignored(self):
+        self.edit(self.previous, "tcgplayer/79.json", lambda doc: doc["prices"].update({"24812": 7, "24999": "rows"}))
+        self.empty_group("24812")
         self.assertEqual(self.problems(), [])
+
+    def test_no_notes_without_a_change(self):
+        notes = []
+        self.assertEqual(self.problems(notes=notes), [])
+        self.assertEqual(notes, [])
+
+    def test_build_fails_when_a_group_with_published_prices_has_no_price_file(self):
+        del self.sources.responses[f"{job.TCGCSV}/tcgplayer/79/24812/prices"]
+        with self.assertRaises(job.JobError) as caught:
+            self.build(force=True)
+        had = len(json.loads(fixture("prices_24812.json"))["results"])
+        self.assertEqual(
+            str(caught.exception),
+            f"group 24812: no price file (HTTP 404), but the published file has {had} price rows for it",
+        )
+
+    def test_build_with_allow_drop_accepts_the_missing_price_file(self):
+        del self.sources.responses[f"{job.TCGCSV}/tcgplayer/79/24812/prices"]
+        job.build(self.out, self.previous, True, get=self.sources.get, sleep=self.sleeps.append, allow_drop=True)
+        self.assertEqual(json.loads((self.out / "tcgplayer/79.json").read_bytes())["prices"]["24812"], [])
 
     def test_published_file_that_is_not_readable_is_ignored(self):
         (self.previous / "tcgplayer/79.json").write_bytes(b"<html>")
