@@ -126,7 +126,10 @@ The job fails, and the last good files stay online, if one of these is true:
 - A game has fewer groups than the published file. A drop of one group, or of 10 % for a game with 20 or
   more groups, is allowed, because TCGplayer sometimes removes or merges a group. Without this allowance,
   one removed group would stop all updates until a person steps in.
-- A group that has prices in the published file has none now.
+- A group that has prices in the published file has no price file at TCGCSV now (HTTP 404).
+- More groups than the allowed group drop have prices in the published file and none now. Up to that number
+  can lose all their prices, because the last listings of a small presale or promo set can sell. TCGCSV still
+  has a price file for such a group, with no rows. The run prints these groups.
 - A rate is not a positive number, or the USD rate is missing.
 
 If a larger change is correct, start "Publish TCGCSV prices" by hand with the `allow_drop` input.

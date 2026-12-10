@@ -66,7 +66,7 @@ jobs:
         run: python3 -m unittest
       - name: Fetch ${{ inputs.source }}
         if: steps.go.outputs.run == 'true'
-        run: python3 prices_job.py build --source ${{ inputs.source }} ${{ inputs.force && '--force' || '' }}
+        run: python3 prices_job.py build --source ${{ inputs.source }} ${{ inputs.force && '--force' || '' }} ${{ inputs.allow_drop && '--allow-drop' || '' }}
       - name: Validate
         id: validate
         if: steps.go.outputs.run == 'true'
