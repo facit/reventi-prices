@@ -316,6 +316,7 @@ class ValidationTests(TempDirs):
         rows = [{"productId": i} for i in range(count)]
         self.edit(self.previous, "tcgplayer/79.json", lambda doc: doc["prices"].update({"24812": rows}))
         self.edit(self.out, "tcgplayer/79.json", lambda doc: doc["prices"].update({"24812": []}))
+        self.edit(self.out, "tcgplayer/79.json", lambda doc: doc["prices"]["23406"].append({"productId": 1}))
 
     def test_group_that_lost_all_its_many_prices_fails(self):
         self.empty_group_that_had(6)
