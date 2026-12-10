@@ -358,6 +358,10 @@ def check(previous_dir: Path, source: str, get=http_get) -> tuple[bool, str | No
 # ---------------------------------------------------------------- validation
 
 
+# A group with at most this many price rows in the published file can have none now.
+MAX_ROWS_A_GROUP_CAN_LOSE = 5
+
+
 def allowed_group_drop(previous_count: int) -> int:
     """How many groups a game can lose from one day to the next.
 
@@ -421,11 +425,19 @@ def check_drop(doc, previous) -> list[str]:
     allowed = allowed_group_drop(before)
     if now < before - allowed:
         problems.append(f"{now} groups, but the published file has {before} (a drop of {allowed} is allowed)")
-    # A group that had prices and now has none is a failed fetch, not a market change.
+    # A group that had many price rows and now has none is a failed fetch, not a market change.
+    # A group with a few rows can lose them all: the last listings of a presale or promo set sold.
     old_prices = previous.get("prices") if isinstance(previous.get("prices"), dict) else {}
-    emptied = sorted(group_id for group_id, rows in doc["prices"].items() if not rows and old_prices.get(group_id))
+    emptied = sorted(
+        group_id
+        for group_id, rows in doc["prices"].items()
+        if not rows and len(old_prices.get(group_id) or []) > MAX_ROWS_A_GROUP_CAN_LOSE
+    )
     if emptied:
-        problems.append(f"groups with prices in the published file and none now: {', '.join(emptied)}")
+        problems.append(
+            f"groups with more than {MAX_ROWS_A_GROUP_CAN_LOSE} price rows in the published file"
+            f" and none now: {', '.join(emptied)}"
+        )
     return problems
 
 

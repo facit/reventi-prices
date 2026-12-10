@@ -311,14 +311,23 @@ class ValidationTests(TempDirs):
         self.edit(self.previous, "tcgplayer/79.json", lambda doc: (doc["groups"].pop(), doc["prices"].pop("24999")))
         self.assertEqual(self.problems(), [])
 
-    def test_group_that_lost_all_its_prices_fails(self):
+    def empty_group_that_had(self, count: int) -> None:
+        """Group 24812 has `count` price rows in the published file and none in the new one."""
+        rows = [{"productId": i} for i in range(count)]
+        self.edit(self.previous, "tcgplayer/79.json", lambda doc: doc["prices"].update({"24812": rows}))
         self.edit(self.out, "tcgplayer/79.json", lambda doc: doc["prices"].update({"24812": []}))
-        self.edit(self.out, "tcgplayer/79.json", lambda doc: doc["prices"]["23406"].append({"productId": 1}))
+
+    def test_group_that_lost_all_its_many_prices_fails(self):
+        self.empty_group_that_had(6)
         self.assertEqual(
             self.problems(),
-            ["tcgplayer/79.json: groups with prices in the published file and none now: 24812"],
+            ["tcgplayer/79.json: groups with more than 5 price rows in the published file and none now: 24812"],
         )
         self.assertEqual(self.problems(allow_drop=True), [])
+
+    def test_group_that_lost_its_few_prices_is_valid(self):
+        self.empty_group_that_had(5)
+        self.assertEqual(self.problems(), [])
 
     def test_published_file_that_is_not_readable_is_ignored(self):
         (self.previous / "tcgplayer/79.json").write_bytes(b"<html>")
